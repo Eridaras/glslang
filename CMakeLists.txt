@@ -294,9 +294,9 @@ function(glslang_pch target pch)
     endif()
 endfunction()
 
-# Exploit mitigations for Linux builds, which compile untrusted shaders. This is
-# set before adding External so that SPIRV-Tools is covered too.
-option(ENABLE_HARDENING "Enables exploit mitigations on Linux" ${PROJECT_IS_TOP_LEVEL})
+# Exploit mitigations, because glslang compiles untrusted shaders. This is set
+# before adding External so that SPIRV-Tools is covered too.
+option(ENABLE_HARDENING "Enables exploit mitigations" ${PROJECT_IS_TOP_LEVEL})
 if(ENABLE_HARDENING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-fstack-protector-strong)
     add_link_options("-Wl,-z,relro,-z,now")
@@ -304,6 +304,16 @@ if(ENABLE_HARDENING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILE
     if(NOT "${CMAKE_CXX_FLAGS}" MATCHES "-fsanitize")
         add_compile_options(
             "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=3>")
+    endif()
+elseif(ENABLE_HARDENING AND APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    # PIE, Fortify and a basic stack protector are already the default.
+    add_compile_options(-fstack-protector-strong)
+elseif(ENABLE_HARDENING AND MSVC)
+    # /GS, /DYNAMICBASE, /HIGHENTROPYVA and /NXCOMPAT are already the default.
+    add_compile_options(/guard:cf)
+    add_link_options(/guard:cf)
+    if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+        add_link_options(/CETCOMPAT)
     endif()
 endif()
 
