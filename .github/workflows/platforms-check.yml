@@ -1,0 +1,69 @@
+name: platforms check
+on: {push: {branches: [platforms-check]}}
+permissions: {contents: read}
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [{r: windows-2022, a: x64, g: Visual Studio 17 2022}, {r: windows-11-arm, a: ARM64, g: Visual Studio 18 2026}]
+    runs-on: ${{matrix.os.r}}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v6
+        with: {fetch-depth: 0}
+      - run: python update_glslang_sources.py
+      - name: Build
+        run: |
+          git worktree add ../base HEAD~3
+          cp -R External/. ../base/External/
+          for d in ../base .; do
+            cmake -S $d -B $d/build -G "${{matrix.os.g}}" -A ${{matrix.os.a}} -DBUILD_WERROR=ON -DGLSLANG_TESTS=ON
+            cmake --build $d/build --config Release -j4
+          done
+      - name: Protections
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $db = (Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Host*\*\dumpbin.exe" | Select-Object -First 1).FullName
+          foreach ($b in "../base/build/StandAlone/Release/glslang.exe", "build/StandAlone/Release/glslang.exe") {
+            "== $b"
+            & $db /headers /loadconfig $b | Select-String "High Entropy|Dynamic base|NX compat|Control Flow Guard|CET compatible|Guard CF function count|Security Cookie|CF instrumented|FID table"
+          }
+      - name: Tests
+        run: ctest -C Release --output-on-failure --test-dir build
+      - name: Compare
+        run: python cmp.py ../base/build/StandAlone/Release/glslang.exe build/StandAlone/Release/glslang.exe
+  windows-other:
+    strategy:
+      fail-fast: false
+      matrix:
+        cfg: [{t: Debug, o: "-DGLSLANG_TESTS=ON"}, {t: Release, o: "-DBUILD_SHARED_LIBS=ON -DGLSLANG_TESTS=ON"}, {t: Release, o: "-T ClangCL"}]
+    runs-on: windows-2022
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v6
+      - run: python update_glslang_sources.py
+      - run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64 ${{matrix.cfg.o}} && cmake --build build --config ${{matrix.cfg.t}} -j4
+      - run: ctest -C ${{matrix.cfg.t}} --output-on-failure --test-dir build
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+        with: {fetch-depth: 0}
+      - run: ./update_glslang_sources.py
+      - name: Build
+        run: |
+          git worktree add ../base HEAD~3
+          cp -R External/. ../base/External/
+          for d in ../base .; do
+            cmake -S $d -B $d/build -DCMAKE_BUILD_TYPE=Release -DBUILD_WERROR=ON -DGLSLANG_TESTS=ON "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+            cmake --build $d/build -j3
+          done
+      - name: Protections
+        run: |
+          for b in ../base/build/StandAlone/glslang build/StandAlone/glslang; do for a in arm64 x86_64; do
+            echo "$b $a pie=$(otool -arch $a -hv $b | grep -c PIE) chk=$(nm -arch $a -u $b | grep -oE '__[a-z_]+_chk$' | tr '\n' ' ') canary_checks=$(otool -arch $a -tV $b | grep -c 'stack_chk_fail')"
+          done; done
+      - run: ctest --output-on-failure --test-dir build
+      - run: python3 cmp.py ../base/build/StandAlone/glslang build/StandAlone/glslang
