@@ -1,0 +1,69 @@
+name: hardening check
+on: {push: {branches: [hardening-check]}}
+permissions: {contents: read}
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-22.04-arm]
+        cc: [{c: clang, x: clang++}, {c: gcc, x: g++}]
+    runs-on: ${{ matrix.os }}
+    env: {CC: "${{ matrix.cc.c }}", CXX: "${{ matrix.cc.x }}"}
+    steps:
+      - uses: actions/checkout@v6
+        with: {fetch-depth: 0}
+      - name: Build original and hardened
+        run: |
+          ./update_glslang_sources.py
+          git worktree add ../base HEAD~2
+          cp -R External/. ../base/External/
+          cmake -S ../base -B ../b-base -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B b-new -DCMAKE_BUILD_TYPE=Release
+          cmake --build ../b-base -j4
+          cmake --build b-new -j4
+      - name: Protections
+        run: |
+          for b in ../b-base/StandAlone/glslang b-new/StandAlone/glslang; do
+            now=$(readelf -dW $b | grep -cE 'BIND_NOW|FLAGS.*NOW' || true)
+            canary=$(readelf -sW $b | grep -c __stack_chk_fail || true)
+            chk=$(readelf -sW $b | grep -oE '__[a-z_]+_chk@' | sort -u | tr '\n' ' ' || true)
+            echo "$b now=$now canary=$canary chk=$chk"
+            case $b in b-new/*) [ $now -gt 0 ] && [ $canary -gt 0 ] && [ -n "$chk" ] ;; esac
+          done
+      - name: Tests
+        run: cd b-new && ctest --output-on-failure
+      - name: Identical output and timing
+        run: |
+          cat > ../cmp.py <<'PY'
+          import subprocess,glob,os,time,statistics
+          src=sorted(f for e in ('vert','frag','comp','geom','tesc','tese') for f in glob.glob('../base/Test/*.'+e))
+          tool={'base':os.path.abspath('../b-base/StandAlone/glslang'),'new':os.path.abspath('b-new/StandAlone/glslang')}
+          def one(t,f):
+              o='/tmp/o.spv'
+              if os.path.exists(o): os.remove(o)
+              p=subprocess.run([tool[t],'-V','--auto-map-locations','--auto-map-bindings','-o',o,os.path.basename(f)],cwd=os.path.dirname(f),capture_output=True,timeout=30)
+              return p.returncode,p.stdout,open(o,'rb').read() if os.path.exists(o) else b''
+          diff=[];ok=[]
+          for f in src:
+              a,b=one('base',f),one('new',f)
+              if a!=b: diff.append(os.path.basename(f))
+              if a[0]==0: ok.append(f)
+          print(f'{len(src)} shaders, {len(ok)} compile to SPIR-V, {len(diff)} differ {diff[:10]}')
+          assert not diff
+          sample=ok[:80]
+          r={'base':[],'new':[]}
+          for n in range(9):
+              for t in (('base','new') if n%2==0 else ('new','base')):
+                  s=time.perf_counter()
+                  for f in sample: one(t,f)
+                  r[t].append(time.perf_counter()-s)
+          b,w=(statistics.median(r[k]) for k in ('base','new'))
+          print(f'timing base={b:.3f}s new={w:.3f}s diff={(w/b-1)*100:+.2f}%')
+          PY
+          python3 -I ../cmp.py
+      - name: Debug, shared and opt-out builds still work
+        run: |
+          cmake -S . -B b-dbg -DCMAKE_BUILD_TYPE=Debug && cmake --build b-dbg -j4 --target glslang-standalone
+          cmake -S . -B b-shared -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON && cmake --build b-shared -j4 --target glslang-standalone
+          cmake -S . -B b-off -DCMAKE_BUILD_TYPE=Release -DENABLE_HARDENING=OFF && ! grep -rq "_FORTIFY_SOURCE" b-off --include=flags.make
